@@ -1,0 +1,530 @@
+================================================================================
+  AquaSOS — Intelligent Rescue Buoy
+  Firmware Documentation & Notes
+  FW v0.3 | nRF52840 + Wio-WM1110
+  ETI Gdańsk + AREX Gdynia
+================================================================================
+
+SPIS TREŚCI
+-----------
+1.  Opis projektu
+2.  Hardware — płytka AquaSOS
+3.  Struktura projektu
+4.  Biblioteki i zależności
+5.  Opis każdego pliku
+6.  Mapowanie pinów
+7.  State machine — stany systemu
+8.  Logika działania
+9.  Device Tree Overlay
+10. Deep Sleep — oszczędzanie energii
+11. Co zostało do zrobienia
+12. Jak flashować płytkę
+
+
+================================================================================
+1. OPIS PROJEKTU
+================================================================================
+
+AquaSOS to autonomiczna boja ratunkowa przeznaczona do:
+- zrzutu z drona latającego lub pływającego
+- ręcznego rzutu przez ratownika/użytkownika
+
+Po aktywacji boja:
+1. Nadmuchuje się przez pojemnik CO2 (serwomechanizm)
+2. Określa swoją pozycję przez GPS (moduł LR1110)
+3. Nadaje pozycję przez LoRa do stacji na brzegu
+4. Miga LED-em dla widoczności w nocy i złej pogodzie
+
+Płytka zawiera moduł Wio-WM1110 który integruje:
+- Nordic nRF52840 (główny procesor ARM Cortex-M4)
+- Semtech LR1110 (LoRa + GNSS w jednym układzie)
+
+
+================================================================================
+2. HARDWARE — PŁYTKA AQUASOS
+================================================================================
+
+Główne komponenty:
+------------------
+B1  — Wio-WM1110 (MCU + LoRa + GPS)
+B2  — CMI-1295-0585T (buzzer)
+D3  — APT1608SGC (LED ratunkowy)
+T1  — 2N7002 (tranzystor MOSFET dla buzzera)
+J7  — złącze JST 3-pin (servo DS3225)
+S1  — przycisk wodoodporny
+J5  — złącze Hall sensor
+J3  — złącze SWD Debug (programowanie)
+J6  — złącze baterii XT60PW-M
+
+Zasilanie:
+----------
+- Bateria Li-ion przez złącze XT60 (J6)
+- USB-C do ładowania i debugowania
+- TPS565208DDCR — przetwornica buck (3.3V)
+- UCC381DP-3 — regulator LDO
+
+
+================================================================================
+3. STRUKTURA PROJEKTU
+================================================================================
+
+aquasos/
+├── src/
+│   ├── main.c          ← główna logika, state machine
+│   ├── buzzer.c/.h     ← sygnały dźwiękowe
+│   ├── servo.c/.h      ← mechanizm inflacji CO2
+│   ├── sensors.c/.h    ← Hall, akcelerometr, przycisk
+│   ├── led.c/.h        ← LED ratunkowy
+│   └── comms.c/.h      ← GPS + LoRa (stub, TODO)
+├── boards/
+│   └── nrf52840dk_nrf52840.overlay  ← mapowanie pinów
+├── CMakeLists.txt      ← konfiguracja buildu
+├── prj.conf            ← włączanie/wyłączanie funkcji
+└── NOTES.txt           ← ten plik
+
+
+================================================================================
+4. BIBLIOTEKI I ZALEŻNOŚCI
+================================================================================
+
+Zephyr RTOS (nRF Connect SDK v2.7.0):
+--------------------------------------
+<zephyr/kernel.h>
+    Podstawy systemu operacyjnego Zephyr.
+    Używana do: k_sleep() — usypianie CPU na określony czas,
+    zarządzanie wątkami i czasem systemowym.
+    Bez tej biblioteki nie można używać żadnych funkcji timing.
+
+<zephyr/sys/printk.h>
+    Wypisywanie tekstu przez port SWD/UART do terminala.
+    Używana do: debugowania, logowania stanu systemu.
+    Na finalnym produkcie można wyłączyć (CONFIG_PRINTK=n)
+    żeby zaoszczędzić flash i przyspieszyć działanie.
+
+<zephyr/drivers/gpio.h>
+    Obsługa pinów cyfrowych (wejścia i wyjścia).
+    Używana do: buzzera, LED, przycisku, Hall sensora.
+    Funkcje: gpio_pin_configure(), gpio_pin_set(), gpio_pin_get(),
+    gpio_pin_interrupt_configure(), gpio_init_callback().
+
+<zephyr/drivers/pwm.h>
+    Generowanie sygnału PWM (Pulse Width Modulation).
+    Używana do: sterowania serwomechanizmem DS3225.
+    Servo interpretuje szerokość impulsu jako pozycję:
+    500µs = 0° (ARMED), 2500µs = 90° (RELEASED).
+
+<zephyr/drivers/i2c.h>
+    Komunikacja I2C z urządzeniami zewnętrznymi.
+    Używana do: odczytu danych z akcelerometru LIS3DHTR.
+    Funkcje: i2c_reg_read_byte(), i2c_reg_write_byte(),
+    i2c_burst_read() — odczyt wielu rejestrów naraz.
+
+<hal/nrf_power.h>
+    Niskopoziomowa kontrola energii nRF52840.
+    Używana do: System OFF (najgłębszy tryb uśpienia ~7.6µA),
+    odczytu przyczyny restartu (reset_reason).
+    To jest biblioteka nrfx — bezpośredni dostęp do hardware
+    bez warstwy abstrakcji Zephyra.
+
+Włączanie bibliotek (prj.conf):
+---------------------------------
+CONFIG_PRINTK=y      — włącz printk (debug)
+CONFIG_GPIO=y        — włącz sterownik GPIO
+CONFIG_PWM=y         — włącz sterownik PWM
+CONFIG_I2C=y         — włącz sterownik I2C
+CONFIG_NRFX_POWER=y  — włącz nrfx power (deep sleep)
+CONFIG_TEST_MODE=y   — tryb testowy (przycisk zamiast czujników)
+
+
+================================================================================
+5. OPIS KAŻDEGO PLIKU
+================================================================================
+
+--- main.c ---
+Główny plik programu. Zawiera:
+- Sprawdzenie przyczyny restartu (po wybudzeniu z deep sleep)
+- Pełną inicjalizację wszystkich podsystemów
+- State machine w pętli while(1)
+- Funkcję trigger_inflation() — sekwencja odpalenia CO2
+- Funkcję transmit_gps() — wysyłanie pozycji
+
+Dlaczego goto?
+    Użyto goto full_init żeby po sprawdzeniu reset_reason
+    przeskoczyć do pełnej inicjalizacji. To jeden z rzadkich
+    przypadków gdzie goto jest uzasadnione w C — alternatywą
+    byłoby powielanie kodu inicjalizacji w dwóch miejscach.
+
+--- buzzer.c/.h ---
+Obsługuje buzzer CMI-1295-0585T przez tranzystor 2N7002.
+Tranzystor MOSFET jest potrzebny bo nRF52840 może dać max 4mA
+na pin GPIO, a buzzer pobiera więcej. MOSFET wzmacnia prąd.
+
+Funkcje:
+    buzzer_init()  — konfiguruje pin jako wyjście
+    buzzer_beep()  — N piknięć o zadanej długości w ms
+
+Sygnały w projekcie:
+    1 krótkie (100ms) = boot OK
+    2 średnie (200ms) = system ARMED
+    3 długie  (500ms) = inflacja potwierdzona
+
+--- servo.c/.h ---
+Obsługuje serwomechanizm DS3225 przez PWM.
+
+Jak działa PWM dla serwa:
+    Sygnał PWM ma okres 20ms (50Hz).
+    Szerokość impulsu HIGH określa pozycję:
+    |‾‾|__________________|‾‾|__________________
+     500µs    19500µs       500µs    19500µs
+    = pozycja 0° (ARMED)
+
+    |‾‾‾‾‾‾‾‾‾‾|__________|‾‾‾‾‾‾‾‾‾‾|__________
+       2500µs    17500µs     2500µs    17500µs
+    = pozycja 90° (RELEASED)
+
+Dlaczego servo_arm() wywoływane przy init?
+    Przy każdym restarcie servo wraca do ARMED.
+    Gdyby płytka zrestartowała się podczas lotu,
+    pojemnik CO2 nie odpaliłby się przypadkowo.
+
+--- sensors.c/.h ---
+Obsługuje wszystkie wejścia fizyczne:
+
+Hall sensor (P0.08):
+    Wykrywa pole magnetyczne magnesu na dronie.
+    Active LOW = magnes w pobliżu (boja w zasobniku).
+    Active HIGH = brak magnesu (boja zrzucona).
+    hall_confirmed_drop() czeka 2 sekundy bez magnesu
+    żeby uniknąć fałszywych triggerów podczas turbulencji.
+
+Akcelerometr LIS3DHTR (I2C, adres 0x19):
+    Mierzy przyspieszenie na 3 osiach (X, Y, Z).
+    Rejestr CTRL_REG1 = 0x57:
+        bity 7-4: 0101 = 100Hz próbkowanie
+        bity 2-0: 111  = wszystkie osie włączone
+    WHO_AM_I = 0x33 — weryfikacja że chip działa.
+    IMPACT_THRESHOLD = 32768 = ~2g (wymaga kalibracji!).
+    i2c_burst_read z bitem 0x80 = auto-increment adresu
+    (czyta 6 rejestrów X_L, X_H, Y_L, Y_H, Z_L, Z_H naraz).
+
+Przycisk S1 (P0.18):
+    Active LOW (pull-up na płytce).
+    button_arm_requested() liczy czas przytrzymania.
+    3 sekundy = świadome uzbrojenie systemu.
+    To produkcyjna funkcja trybu ręcznego, nie debug.
+
+--- led.c/.h ---
+Obsługuje LED ratunkowy D3 (APT1608SGC) na P0.19.
+
+led_blink() wywołuje się w każdej iteracji STATE_DEPLOYED:
+    100ms ON → 900ms OFF = 1 mignięcie na sekundę.
+    Ten rytm jest widoczny z dużej odległości
+    i oszczędza energię vs. ciągłe świecenie.
+
+--- comms.c/.h ---
+STUB — niezaimplementowany, czeka na decyzję o odbiorniku.
+
+Docelowo obsługuje LR1110 przez SPI:
+    GPS: lr11xx_gnss_scan() → dane satelitarne → LoRa Cloud
+    LoRa P2P: lr11xx_radio_send() → pakiet do odbiornika na brzegu
+
+UWAGA: LR1110 nie zwraca gotowych współrzędnych GPS!
+    Zwraca surowe dane satelitarne (pseudozakresy) które
+    trzeba wysłać do serwera Semtech (LoRa Cloud) żeby
+    dostać lat/lon. To wymaga architektury serwer-klient.
+
+Na razie funkcje zwracają placeholder Gdańsk (54.3520, 18.6466).
+
+--- nrf52840dk_nrf52840.overlay ---
+Device Tree Overlay — mówi Zephyrowi które piny fizyczne
+odpowiadają którym funkcjom. Bez tego kod trafiałby
+w domyślne piny płytki developerskiej nrf52840dk
+zamiast w piny płytki AquaSOS.
+
+Dlaczego używamy nrf52840dk jako bazę?
+    Bo nasz SDK v2.7.0 nie zawiera definicji dla wio_wm1110_dev_kit.
+    Overlay nadpisuje tylko to co jest inne — reszta (USB, SWD,
+    zegary, pamięć flash) pozostaje z definicji nrf52840dk
+    bo nRF52840 jest identyczny w obu płytkach.
+
+
+================================================================================
+6. MAPOWANIE PINÓW
+================================================================================
+
+Pin WM1110 | nRF52840 GPIO | Funkcja              | Komponent
+-----------|---------------|----------------------|------------------
+Pin 35     | P0.12         | Buzzer (OUT)         | CMI-1295 + 2N7002
+Pin 36     | P0.18         | Przycisk S1 (IN)     | Waterproof button
+Pin 33     | P0.08         | Hall sensor (IN)     | J5 connector
+Pin 29     | P0.29         | Accel INT (IN)       | LIS3DHTR
+Pin 25     | P0.11         | Servo PWM (OUT)      | DS3225 via J7
+Pin 61     | P0.19         | LED ratunkowy (OUT)  | APT1608SGC D3
+Pin 39     | P0.13         | I2C SCL              | LIS3DHTR
+Pin 38     | P0.14         | I2C SDA              | LIS3DHTR
+Pin 32     | P0.06         | Power ENABLE (OUT)   | Regulator 3.3V
+Pin 31     | P0.04         | Power CT (IN)        | Current sense
+Pin 50     | SWDIO         | Debug / Flash        | J3 connector
+Pin 51     | SWDCLK        | Debug / Flash        | J3 connector
+
+Złącze J3 (SWD Debug) — do flashowania:
+Pin 1 → 3.3V
+Pin 2 → GND
+Pin 3 → SWDIO
+Pin 4 → SWDCLK
+
+Złącze J7 (Servo):
+Pin 1 → GND
+Pin 2 → 5V (z zasilania)
+Pin 3 → PWM (P0.11)
+
+
+================================================================================
+7. STATE MACHINE — STANY SYSTEMU
+================================================================================
+
+                    ┌─────────────┐
+                    │  STATE_BOOT │  (tylko przez chwilę przy starcie)
+                    └──────┬──────┘
+                           │ inicjalizacja OK
+                           ▼
+                    ┌─────────────────┐
+              ┌────►│ STATE_STANDBY   │◄──── restart po fałszywym alarmie
+              │     │ Deep sleep      │
+              │     │ ~7.6µA          │
+              │     └────────┬────────┘
+              │              │ Hall: brak magnesu >2s
+              │              │ LUB Przycisk: 3 sekundy
+              │              ▼
+              │     ┌─────────────────┐
+              │     │  STATE_ARMED    │
+              │     │ GPS nadaje      │
+              │     │ Accel polling   │
+              │     └────────┬────────┘
+              │              │ Accel: uderzenie >2g
+              │              ▼
+              │     ┌─────────────────┐
+              │     │ STATE_INFLATING │
+              │     │ Servo → 90°     │  (~1 sekunda)
+              │     │ CO2 odpala się  │
+              │     └────────┬────────┘
+              │              │ automatycznie
+              │              ▼
+              │     ┌─────────────────┐
+              │     │ STATE_DEPLOYED  │
+              │     │ GPS + LoRa      │
+              │     │ LED miga        │
+              │     │ do rozładowania │
+              │     └─────────────────┘
+              │
+              └── fałszywy alarm (Hall wrócił / przycisk za krótko)
+
+
+================================================================================
+8. LOGIKA DZIAŁANIA
+================================================================================
+
+SCENARIUSZ 1 — Zrzut z drona:
+-------------------------------
+1. Boja siedzi w zasobniku drona
+2. Hall sensor wykrywa magnes → STATE_STANDBY → deep sleep
+3. Operator otwiera zasobnik → boja spada
+4. Magnes oddala się → Hall pin HIGH
+5. Po 2 sekundach bez magnesu → ARMED (restart z System OFF)
+6. Boja spada przez powietrze → akcelerometr czyta dane
+7. Uderzenie o wodę → przyspieszenie >2g → trigger_inflation()
+8. Servo obraca się do 90° → ciągnie linkę → CO2 odpala
+9. Boja nadmuchuje się w ciągu sekund
+10. LED miga, GPS szuka satelitów, LoRa nadaje pozycję
+
+SCENARIUSZ 2 — Rzut ręczny:
+------------------------------
+1. Ratownik trzyma przycisk 3 sekundy
+2. 2 piknięcia = system ARMED
+3. Ratownik rzuca boję w kierunku tonącego
+4. Uderzenie o wodę → akcelerometr → trigger_inflation()
+5. Reszta jak w scenariuszu 1
+
+WYBUDZENIE Z DEEP SLEEP:
+--------------------------
+Po nrf_power_system_off() nRF52840 NIE kontynuuje kodu.
+Restartuje się całkowicie od main().
+Przy każdym starcie sprawdzamy reset_reason:
+- NRF_POWER_RESETREAS_OFF_MASK = restart po System OFF
+- Brak tej flagi = świeży start (zasilanie podłączone)
+
+Dlaczego taka architektura?
+    System OFF zużywa ~7.6µA vs ~5mA przy normalnej pracy.
+    To 660x mniejsze zużycie. Przy baterii 5000mAh:
+    - Normalnie: ~1000 godzin
+    - System OFF: ~660 000 godzin (praktycznie wieczność)
+    Ważne gdy boja może czekać tygodniami na użycie.
+
+
+================================================================================
+9. DEVICE TREE OVERLAY
+================================================================================
+
+Plik: boards/nrf52840dk_nrf52840.overlay
+
+Device Tree:
+    System opisu hardware w Zephyrze. Zamiast hardkodować
+    piny w kodzie C, opisuje się je w pliku .dts/.overlay.
+    Zephyr generuje z nich nagłówki C przy kompilacji.
+
+Co robi nasz overlay:
+    1. Definiuje buzzer jako gpio-leds node (P0.12)
+    2. Definiuje LED jako gpio-leds node (P0.19)
+    3. Definiuje przycisk jako gpio-keys node (P0.18)
+    4. Definiuje Hall sensor jako gpio-keys node (P0.08)
+    5. Konfiguruje PWM0 na pin P0.11 (servo)
+    6. Konfiguruje I2C0 na piny P0.13/P0.14 (akcelerometr)
+    7. Definiuje LIS3DHTR jako urządzenie I2C pod adresem 0x19
+
+Dlaczego pinctrl ma dwa stany (default i sleep)?
+    Zephyr wymaga definicji stanu "sleep" dla PWM i I2C.
+    W stanie sleep piny są w trybie low-power-enable
+    co zmniejsza zużycie energii gdy peryferia są nieaktywne.
+
+Błędy IntelliSense w overlay:
+    VS Code nie rozumie składni Device Tree bez dedykowanego
+    pluginu. Błędy takie jak "Unknown define GPIO_ACTIVE_HIGH"
+    to TYLKO problemy edytora — nie wpływają na kompilację.
+    Build (west build) zawsze jest autorytetem, nie edytor.
+
+
+================================================================================
+10. DEEP SLEEP — OSZCZĘDZANIE ENERGII
+================================================================================
+
+nRF52840 ma kilka trybów uśpienia:
+    - Active:     ~5mA   (pełna praca)
+    - k_sleep():  ~1mA   (CPU śpi, peryferia aktywne)
+    - System OFF: ~7.6µA (prawie wszystko wyłączone)
+
+My używamy System OFF przez nrf_power_system_off(NRF_POWER).
+
+Jak działa wybudzenie:
+    GPIO interrupt konfigurowany przez gpio_pin_interrupt_configure()
+    budzi CPU z System OFF. Wtedy nRF52840 restartuje się.
+    Callbacki (hall_wakeup_handler, button_wakeup_handler)
+    są puste — samo przerwanie wystarczy do wybudzenia.
+    Logika sprawdzana jest przy starcie w bloku reset_reason.
+
+Ważne ograniczenie:
+    W STATE_STANDBY przerwania MUSZĄ być skonfigurowane
+    PRZED wywołaniem nrf_power_system_off().
+    Dlatego setup_wakeup_interrupts() wywoływane jest
+    podczas inicjalizacji, nie bezpośrednio przed sleep.
+
+
+================================================================================
+11. CO ZOSTAŁO DO ZROBIENIA
+================================================================================
+
+PRIORYTET WYSOKI — GPS i LoRa:
+--------------------------------
+Wymagania:
+    - Biblioteka SWDR001 od Semtech (driver LR1110)
+    - Piny SPI między nRF52840 a LR1110 (wewnętrzne w module)
+    - Decyzja o architekturze odbiornika na brzegu
+
+Opcje odbiornika:
+    - Drugi moduł WM1110 jako odbiornik
+    - TTGO LoRa32 (ESP32 + LoRa, ~20€)
+    - Laptop + USB dongle LoRa
+
+Uwaga o GPS z LR1110:
+    LR1110 NIE daje gotowych współrzędnych.
+    Daje surowe dane GNSS które trzeba wysłać do
+    Semtech LoRa Cloud solver żeby dostać lat/lon.
+    Alternatywa: użyć zewnętrznego modułu GPS (np. u-blox)
+    i LR1110 tylko do transmisji LoRa.
+
+PRIORYTET ŚREDNI — Kalibracja sensorów:
+-----------------------------------------
+IMPACT_THRESHOLD (sensors.h):
+    Obecna wartość: 32768 (~2g)
+    Jak kalibrować: podłącz SWD, wypisuj wartości X/Y/Z
+    przez printk podczas testów uderzenia o wodę.
+    Dostosuj próg żeby nie było fałszywych triggerów
+    podczas normalnego lotu dronem.
+
+HALL_DROP_CONFIRM_MS (sensors.h):
+    Obecna wartość: 2000ms
+    Jak kalibrować: testuj z prawdziwym magnesem i dronem.
+    Za krótko = fałszywy trigger. Za długo = opóźnienie inflacji.
+
+PRIORYTET NISKI — Optymalizacje:
+----------------------------------
+- GPS nadaje co 2 sekundy w STATE_ARMED i STATE_DEPLOYED.
+  Można zmniejszyć częstotliwość w DEPLOYED żeby oszczędzać baterię.
+- Dodać watchdog timer żeby system zrestartował się
+  jeśli coś zawiesi się w nieoczekiwany sposób.
+- Dodać licznik czasu w STATE_DEPLOYED — po np. 24 godzinach
+  przejść w tryb oszczędzania energii (rzadsze nadawanie GPS).
+
+
+================================================================================
+12. JAK FLASHOWAĆ PŁYTKĘ
+================================================================================
+
+Potrzebny sprzęt:
+    - J-Link EDU Mini lub J-Link EDU (~20-50€)
+    - Kabel 4-żyłowy do J3 (SWDIO, SWDCLK, 3.3V, GND)
+
+Podłączenie J-Link do J3:
+    J3 Pin 1 → VTG  na J-Link (3.3V reference)
+    J3 Pin 2 → GND  na J-Link
+    J3 Pin 3 → SWDIO na J-Link
+    J3 Pin 4 → SWDCLK na J-Link
+
+Plik do flashowania:
+    Po każdym buildzie w VS Code:
+    C:\Users\oem\Aqua\aquasos\build\zephyr\zephyr.hex
+
+Przez J-Flash (GUI):
+    1. Otwórz J-Flash
+    2. File → Open → zephyr.hex
+    3. Target → Connect
+    4. Target → Production Programming
+
+Przez wiersz poleceń (nrfjprog):
+    nrfjprog --family NRF52 --program zephyr.hex --chiperase --verify
+
+Przez VS Code (gdy J-Link podłączony):
+    W panelu nRF Connect → Flash (automatycznie używa zephyr.hex)
+
+Debug przez RTT:
+    Po flashowaniu otwórz J-Link RTT Viewer
+    Target: nRF52840_xxAA, Speed: 4000 kHz
+    Zobaczysz wszystkie printk() w czasie rzeczywistym.
+
+================================================================================
+TODO LIST
+================================================================================
+Odbiorniku LoRa — jak zdecydujesz co będzie na plaży
+Fizycznej płytce — kalibracja sensorów i pierwsze testy
+GPS/LoRa — implementacja LR1110
+
+================================================================================
+KONTAKT I ZASOBY
+================================================================================
+
+Projekt: AquaSOS — Self Inflating Buoy
+GitHub:  https://github.com/t0m-m/AquaSOS---Self-Inflating-Buoy
+Uczelnia: ETI, Politechnika Gdańska
+Partner:  AREX Automation and Measurement Devices Plant, Gdynia
+
+Przydatne linki:
+    nRF Connect SDK docs:  https://docs.nordicsemi.com
+    Zephyr RTOS docs:      https://docs.zephyrproject.org
+    LR1110 datasheet:      https://semtech.com/products/wireless-rf/lora-edge/lr1110
+    WM1110 datasheet:      https://files.seeedstudio.com/products/SenseCAP/Wio-WM1110/
+    SWDR001 (LR11xx driver): https://github.com/Lora-net/SWDR001
+    LIS3DHTR datasheet:    https://www.st.com/resource/en/datasheet/lis3dh.pdf
+    DS3225 servo spec:     Pulse 500-2500µs, 50Hz, 90° wariant
+
+================================================================================
+  Koniec dokumentacji — AquaSOS FW v0.3
+================================================================================

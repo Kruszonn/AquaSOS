@@ -1,0 +1,123 @@
+/*
+ * AquaSOS — Device Tree Overlay
+ * Nadpisuje domyślne piny nrf52840dk
+ * dla custom płytki AquaSOS (Wio-WM1110)
+ */
+
+/ {
+    aliases {
+        aquasos-buzzer = &buzzer;
+        aquasos-led    = &led_sos;
+        
+    };
+
+    /*
+     * Buzzer — P0.12, pin 35
+     * Sterowany przez tranzystor 2N7002
+     * Active HIGH
+     */
+    buzzer: buzzer {
+        compatible = "gpio-leds";
+        buzzer_pin: buzzer_0 {
+            gpios = <&gpio0 12 GPIO_ACTIVE_HIGH>;
+            label = "Buzzer";
+        };
+    };
+
+    /*
+     * LED ratunkowy — P0.19, pin 61
+     * D3 APT1608SGC
+     * Active HIGH
+     */
+    led_sos: led_sos {
+        compatible = "gpio-leds";
+        led_sos_pin: led_sos_0 {
+            gpios = <&gpio0 19 GPIO_ACTIVE_HIGH>;
+            label = "SOS LED";
+        };
+    };
+
+    /*
+     * Przycisk S1 — P0.18, pin 36
+     * Active LOW, pull-up na płytce
+     */
+    buttons {
+        compatible = "gpio-keys";
+        button_sos: button_sos {
+            gpios = <&gpio0 18 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+            label = "SOS Button";
+        };
+    };
+
+    /*
+     * Hall sensor — P0.08, pin 33
+     * Active LOW gdy magnes wykryty
+     */
+    hall: hall {
+        compatible = "gpio-keys";
+        hall_pin: hall_0 {
+            gpios = <&gpio0 8 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+            label = "Hall Sensor";
+        };
+    };
+};
+
+/*
+ * PWM — Servo DS3225
+ * P0.11, pin 25
+ */
+&pwm0 {
+    status = "okay";
+    pinctrl-0 = <&pwm0_default>;
+    pinctrl-1 = <&pwm0_sleep>;
+    pinctrl-names = "default", "sleep";
+};
+
+&pinctrl {
+    pwm0_default: pwm0_default {
+        group1 {
+            psels = <NRF_PSEL(PWM_OUT0, 0, 11)>;
+        };
+    };
+
+    pwm0_sleep: pwm0_sleep {
+        group1 {
+            psels = <NRF_PSEL(PWM_OUT0, 0, 11)>;
+            low-power-enable;
+        };
+    };
+};
+
+/*
+ * I2C — LIS3DHTR akcelerometr
+ * SCL = P0.13, pin 39
+ * SDA = P0.14, pin 38
+ */
+&i2c0 {
+    status = "okay";
+    pinctrl-0 = <&i2c0_default>;
+    pinctrl-1 = <&i2c0_sleep>;
+    pinctrl-names = "default", "sleep";
+
+    lis3dh: lis3dh@19 {
+        compatible = "st,lis2dh";
+        reg = <0x19>;
+    };
+};
+
+&pinctrl {
+    i2c0_default: i2c0_default {
+        group1 {
+            psels = <NRF_PSEL(TWIM_SDA, 0, 14)>,
+                    <NRF_PSEL(TWIM_SCL, 0, 13)>;
+        };
+    };
+
+    i2c0_sleep: i2c0_sleep {
+        group1 {
+            psels = <NRF_PSEL(TWIM_SDA, 0, 14)>,
+                    <NRF_PSEL(TWIM_SCL, 0, 13)>;
+            low-power-enable;
+        };
+    };
+};
